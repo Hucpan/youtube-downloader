@@ -6,6 +6,7 @@ Modes:
   3. Только текст        — .srt (with timecodes) + clean .txt transcript, no video
   4. Только аудио        — MP3
 """
+import copy
 import glob
 import json
 import os
@@ -14,11 +15,13 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog
 
 import customtkinter as ctk
 import yt_dlp
+from yt_dlp.postprocessor import FFmpegEmbedSubtitlePP
 
 APP_NAME = "YouTube Downloader"
 CONFIG_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "YTDownloader")
@@ -128,27 +131,24 @@ def srt_to_text(srt_path):
     return "\n\n".join(paras)
 
 
-def make_transcripts(ydl, info, log):
-    """Create clean .txt next to every downloaded .srt (works for playlists too)."""
-    if not info:
-        return
-    if info.get("_type") == "playlist" or info.get("entries"):
-        for e in info.get("entries") or []:
-            make_transcripts(ydl, e, log)
-        return
-    base = os.path.splitext(ydl.prepare_filename(info))[0]
-    subs = glob.glob(glob.escape(base) + ".*.srt") or glob.glob(glob.escape(base) + ".*.vtt")
-    if not subs:
-        log(f"⚠ Нет субтитров на выбранном языке: {info.get('title', '')}")
-        return
-    for sub in subs:
+def finalize_subs(base, keys, info, log):
+    """Rename "ru-orig" files to "ru" and write a clean .txt next to every .srt."""
+    for key in keys:
+        files = glob.glob(glob.escape(base) + f".{key}.srt") or glob.glob(glob.escape(base) + f".{key}.vtt")
+        if not files:
+            continue
+        sub = files[0]
+        if key.endswith("-orig"):
+            nice = sub.replace(f".{key}.", f".{key[:-5]}.")
+            if not os.path.exists(nice):
+                os.replace(sub, nice)
+                sub = nice
         txt_path = os.path.splitext(sub)[0] + ".txt"
         try:
             text = srt_to_text(sub)
             if text.strip():
                 with open(txt_path, "w", encoding="utf-8") as f:
                     f.write(f"{info.get('title', '')}\n{info.get('webpage_url', '')}\n\n{text}\n")
-                log(f"📝 Текст: {os.path.basename(txt_path)}")
         except Exception as e:
             log(f"Не удалось сделать текст из {os.path.basename(sub)}: {e}")
 
@@ -175,6 +175,7 @@ class App(ctk.CTk):
         self.playlist = tk.BooleanVar(value=False)
         self.busy = False
         self.cancel_flag = False
+        self.prefix = ""
         self.ffmpeg_dir = find_ffmpeg()
 
         self._build()
@@ -346,7 +347,7 @@ class App(ctk.CTk):
             txt = f"{frac*100:5.1f}%  {done/1e6:.1f}/{total/1e6:.1f} МБ  {speed/1e6:.1f} МБ/с"
             if eta is not None:
                 txt += f"  осталось {int(eta)//60}:{int(eta)%60:02d}"
-            self.set_status(f"Скачивание: {name}   {txt}", frac)
+            self.set_status(f"{self.prefix}Скачивание: {name}   {txt}", frac)
         elif d["status"] == "finished":
             self.set_status("Обработка файла (ffmpeg)…", 1)
 
@@ -358,32 +359,31 @@ class App(ctk.CTk):
             if n:
                 self.set_status(n + "…")
 
-    def _build_opts(self, sub_langs):
-        mode, folder = self.mode.get(), self.folder.get()
-        height = QUALITIES.get(self.quality.get())
-        os.makedirs(folder, exist_ok=True)
-        tmpl = "%(title).150B [%(id)s].%(ext)s"
-        if self.playlist.get():
-            tmpl = "%(playlist_title|Плейлист).80B/%(playlist_index|0)03d - " + tmpl
+    def _base_opts(self, outtmpl):
         opts = {
-            "outtmpl": os.path.join(folder, tmpl),
-            "noplaylist": not self.playlist.get(),
+            "outtmpl": outtmpl,
+            "noplaylist": True,
             "progress_hooks": [self._hook],
             "postprocessor_hooks": [self._pp_hook],
             "quiet": True,
             "no_warnings": True,
             "noprogress": True,
             "windowsfilenames": True,
-            "ignoreerrors": "only_download" if self.playlist.get() else False,
             "logger": _Logger(self.log),
             "postprocessors": [],
             "retries": 10,
             "fragment_retries": 10,
+            "js_runtimes": JS_RUNTIMES,
         }
         if self.ffmpeg_dir:
             opts["ffmpeg_location"] = self.ffmpeg_dir
-        opts["js_runtimes"] = JS_RUNTIMES
+        return opts
 
+    def _media_opts(self, outtmpl, sub_keys):
+        """Options for the main download (video / audio), with already-fetched subtitles."""
+        mode = self.mode.get()
+        height = QUALITIES.get(self.quality.get())
+        opts = self._base_opts(outtmpl)
         hcap = f"[height<={height}]" if height else ""
         if mode in ("video", "video_text"):
             if self.ffmpeg_dir:
@@ -398,67 +398,181 @@ class App(ctk.CTk):
             if self.ffmpeg_dir:
                 opts["postprocessors"].append({"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
                                                "preferredquality": "192"})
-        elif mode == "text":
-            opts["skip_download"] = True
+        return opts
 
-        if mode in ("video_text", "text"):
-            opts.update(writesubtitles=True, writeautomaticsub=True, subtitleslangs=sub_langs,
-                        subtitlesformat="srt/vtt/best")
+    def _pick_tracks(self, info):
+        """Choose subtitle tracks. Real tracks first; YouTube auto-translation only as a fallback
+        (translation requests are the ones YouTube rate-limits with HTTP 429)."""
+        manual = {k: v for k, v in (info.get("subtitles") or {}).items() if k != "live_chat"}
+        auto = info.get("automatic_captions") or {}
+        orig = info.get("language") or next((k[:-5] for k in auto if k.endswith("-orig")), None)
+        wanted = LANGS[self.lang.get()]
+        if wanted is None:
+            wanted = [orig] if orig else ["ru", "en"]
+            self.log(f"Язык оригинала: {orig or 'не определён, беру ru + en'}")
+        keys = []
+        for lang in wanted:
+            m = [k for k in manual if k == lang or k.startswith(lang + "-")]
+            if m:
+                keys.append((m[0], "субтитры автора"))
+            elif f"{lang}-orig" in auto:
+                keys.append((f"{lang}-orig", "автосубтитры"))
+            elif lang in auto and (orig or "").split("-")[0] == lang:
+                keys.append((lang, "автосубтитры"))
+            elif lang in auto:
+                keys.append((lang, "автоперевод YouTube"))
+        # translations go last so the original text is fetched before any rate limit kicks in
+        keys.sort(key=lambda kv: kv[1] == "автоперевод YouTube")
+        return keys
+
+    def _fetch_subs(self, info, outtmpl, keys):
+        """Download each subtitle track separately, retrying on HTTP 429. Never fatal."""
+        got = []
+        base = None
+        for n, (key, kind) in enumerate(keys):
+            if n:
+                time.sleep(2)  # be gentle with YouTube between subtitle requests
+            opts = self._base_opts(outtmpl)
+            opts.update(skip_download=True, writesubtitles=True, writeautomaticsub=True,
+                        subtitleslangs=[key], subtitlesformat="srt/vtt/best", logger=_Silent())
             if self.ffmpeg_dir:
                 opts["postprocessors"].append({"key": "FFmpegSubtitlesConvertor", "format": "srt",
                                                "when": "before_dl"})
-                if mode == "video_text":
-                    opts["postprocessors"].append({"key": "FFmpegEmbedSubtitle", "already_have_subtitle": True})
-        return opts
+            # YouTube nearly always throttles auto-translations, so don't wait long for them
+            waits = [5] if kind == "автоперевод YouTube" else [5, 15, 30]
+            for attempt in range(len(waits) + 1):
+                self._check_cancel()
+                self.set_status(f"Скачиваю текст: {key} ({kind})…")
+                try:
+                    with yt_dlp.YoutubeDL(opts) as y:
+                        base = os.path.splitext(y.prepare_filename(info))[0]
+                        y.process_ie_result(copy.deepcopy(info), download=True)
+                    if glob.glob(glob.escape(base) + f".{key}.*"):
+                        got.append(key)
+                        self.log(f"📝 Текст {key} ({kind}) — скачан")
+                    else:
+                        self.log(f"⚠ Текст {key} не найден")
+                    break
+                except yt_dlp.utils.DownloadCancelled:
+                    raise
+                except Exception as e:
+                    err = _clean(e)
+                    if "429" in err and attempt < len(waits):
+                        w = waits[attempt]
+                        self.log(f"⏳ YouTube просит подождать (429) — повтор текста {key} через {w} с…")
+                        self._sleep(w)
+                        continue
+                    reason = "YouTube ограничил запросы (429)" if "429" in err else err[:200]
+                    self.log(f"⚠ Текст {key} ({kind}) не скачался: {reason}. Остальное продолжаю.")
+                    break
+        return got, base
 
-    def _resolve_langs(self, url):
-        langs = LANGS[self.lang.get()]
-        if langs is not None:
-            return langs
-        # "Язык оригинала": ask YouTube which language the video is in
-        try:
-            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "skip_download": True,
-                                   "js_runtimes": JS_RUNTIMES,
-                                   "noplaylist": not self.playlist.get(), "extract_flat": "in_playlist"}) as y:
-                info = y.extract_info(url, download=False)
+    def _check_cancel(self):
+        if self.cancel_flag:
+            raise yt_dlp.utils.DownloadCancelled("Отменено пользователем")
+
+    def _sleep(self, sec):
+        for _ in range(int(sec * 10)):
+            self._check_cancel()
+            time.sleep(0.1)
+
+    def _collect(self, url):
+        """Return [(video_url, outtmpl)] — one item, or every video of a playlist."""
+        folder = self.folder.get()
+        os.makedirs(folder, exist_ok=True)
+        name = "%(title).150B [%(id)s].%(ext)s"
+        if self.playlist.get():
+            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": "in_playlist",
+                                   "js_runtimes": JS_RUNTIMES, "logger": _Silent()}) as y:
+                pl = y.extract_info(url, download=False)
+            if pl and pl.get("_type") == "playlist":
+                title = yt_dlp.utils.sanitize_filename(pl.get("title") or "Плейлист", restricted=False)[:80]
+                entries = [e for e in (pl.get("entries") or []) if e]
+                self.log(f"Плейлист «{title}»: {len(entries)} видео")
+                return [(e.get("url") or e.get("id"), os.path.join(folder, title, f"{i:03d} - {name}"))
+                        for i, e in enumerate(entries, 1)]
+        return [(url, os.path.join(folder, name))]
+
+    def _download_one(self, url, outtmpl):
+        mode = self.mode.get()
+        self.set_status(f"{self.prefix}Получаю информацию о видео…", 0)
+        # One YoutubeDL session for both reading the info and downloading the media:
+        # YouTube answers 403 if the media is fetched by a different session.
+        with yt_dlp.YoutubeDL(self._media_opts(outtmpl, [])) as y:
+            info = y.extract_info(url, download=False)
             if info.get("_type") == "playlist":
-                return ["ru", "en"]
-            lang = info.get("language")
-            if not lang:
-                orig = [k for k in (info.get("automatic_captions") or {}) if k.endswith("-orig")]
-                lang = orig[0][:-5] if orig else None
-            if lang:
-                self.log(f"Язык оригинала: {lang}")
-                return [lang, f"{lang}-orig"]
-        except Exception:
-            pass
-        return ["ru", "en"]
+                raise RuntimeError("Это ссылка на плейлист — поставьте галочку «скачать весь плейлист»")
+            title = info.get("title", "")
+            base = os.path.splitext(y.prepare_filename(info))[0]
+
+            sub_keys = []
+            if mode in ("video_text", "text"):
+                tracks = self._pick_tracks(info)
+                if not tracks:
+                    self.log(f"⚠ У видео нет субтитров на выбранном языке: {title}")
+                else:
+                    sub_keys, _ = self._fetch_subs(info, outtmpl, tracks)
+
+            if mode != "text":
+                self._check_cancel()
+                y.params["ignoreerrors"] = True  # a late subtitle hiccup must not kill the video
+                if mode == "video_text" and sub_keys:
+                    # subtitle files are already on disk: yt-dlp only picks them up and embeds them
+                    y.params.update(writesubtitles=True, writeautomaticsub=True, subtitleslangs=sub_keys,
+                                    subtitlesformat="srt/vtt/best")
+                    if self.ffmpeg_dir:
+                        y.add_post_processor(FFmpegEmbedSubtitlePP(y, already_have_subtitle=True),
+                                             when="post_process")
+                res = y.process_ie_result(copy.deepcopy(info), download=True)
+                if res is None or not glob.glob(glob.escape(base) + ".*"):
+                    raise RuntimeError(f"Не удалось скачать: {title}")
+
+        if sub_keys and base:
+            finalize_subs(base, sub_keys, info, self.log)
+        self.log(f"✅ Готово: {title}")
 
     def _worker(self, url):
         mode = self.mode.get()
+        self.prefix = ""
         try:
             self.log(f"\n━━━ {dict((k, t) for k, t, _ in MODES)[mode].split('  ', 1)[1]}: {url}")
-            sub_langs = self._resolve_langs(url) if mode in ("video_text", "text") else []
-            if mode in ("video_text", "text"):
-                # YouTube auto-captions are listed as e.g. "ru" (translated) and "en-orig"; prefer real tracks
-                sub_langs = [l for l in sub_langs]
-            opts = self._build_opts(sub_langs)
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                self.set_status("Получаю информацию о видео…", 0)
-                info = ydl.extract_info(url, download=True)
-                if mode in ("video_text", "text"):
-                    make_transcripts(ydl, info, self.log)
-            title = (info or {}).get("title", "")
-            n = len(info.get("entries") or []) if info and info.get("_type") == "playlist" else 1
-            self.log(f"✅ Готово: {title}" + (f" ({n} шт.)" if n > 1 else ""))
-            self._finish(True, f"✅ Готово! Файлы в папке: {self.folder.get()}")
+            self.set_status("Получаю информацию…", 0)
+            items = self._collect(url)
+            ok = failed = 0
+            for i, (vurl, outtmpl) in enumerate(items, 1):
+                self._check_cancel()
+                self.prefix = f"[{i}/{len(items)}] " if len(items) > 1 else ""
+                try:
+                    self._download_one(vurl, outtmpl)
+                    ok += 1
+                except yt_dlp.utils.DownloadCancelled:
+                    raise
+                except Exception as e:
+                    failed += 1
+                    self.log(f"❌ Ошибка: {_clean(e)}")
+            if ok and not failed:
+                self._finish(True, f"✅ Готово! Файлы в папке: {self.folder.get()}")
+            elif ok:
+                self._finish(True, f"⚠ Скачано {ok}, с ошибкой {failed} — см. журнал")
+            else:
+                self._finish(False, "❌ Ошибка — подробности в журнале ниже")
         except yt_dlp.utils.DownloadCancelled:
             self.log("✖ Отменено")
             self._finish(False, "Отменено")
         except Exception as e:
-            msg = re.sub(r"\x1b\[[0-9;]*m", "", str(e))
-            self.log(f"❌ Ошибка: {msg}")
+            self.log(f"❌ Ошибка: {_clean(e)}")
             self._finish(False, "❌ Ошибка — подробности в журнале ниже")
+
+
+def _clean(e):
+    return re.sub(r"\x1b\[[0-9;]*m", "", str(e)).replace("ERROR: ", "")
+
+
+class _Silent:
+    def debug(self, msg):
+        pass
+
+    info = warning = error = debug
 
 
 class _Logger:
