@@ -21,6 +21,7 @@ from tkinter import filedialog
 
 import customtkinter as ctk
 import yt_dlp
+from yt_dlp.cookies import extract_cookies_from_browser
 from yt_dlp.postprocessor import FFmpegEmbedSubtitlePP
 
 APP_NAME = "YouTube Downloader"
@@ -81,6 +82,48 @@ def find_js_runtimes():
 
 
 JS_RUNTIMES = find_js_runtimes()
+
+
+def find_firefox():
+    """Path to firefox.exe, or None."""
+    for var in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        p = os.path.join(os.environ.get(var, ""), "Mozilla Firefox", "firefox.exe")
+        if os.path.isfile(p):
+            return p
+    return shutil.which("firefox")
+
+
+def firefox_login_problem():
+    """None if Firefox holds a YouTube login, otherwise a message for the user.
+    Only cookie names are looked at; values are never shown or stored."""
+    try:
+        jar = extract_cookies_from_browser("firefox")
+    except FileNotFoundError:
+        return ("Не найден вход в Firefox. Нажмите «Открыть Firefox», войдите в YouTube, "
+                "закройте Firefox и попробуйте снова.")
+    except Exception as e:
+        return f"Не удалось прочитать вход из Firefox: {_clean(e)[:200]}"
+    names = {c.name for c in jar if c.domain.lstrip(".").endswith("youtube.com")}
+    if "LOGIN_INFO" not in names:
+        return ("В Firefox нет входа в YouTube. Нажмите «Открыть Firefox», войдите в аккаунт, "
+                "закройте Firefox и попробуйте снова.")
+    return None
+
+
+def is_bot_check(e):
+    return "not a bot" in str(e)
+
+
+def explain(e, login):
+    """Error text for the log, in plain Russian where we know the cause."""
+    if is_bot_check(e):
+        if login:
+            return ("YouTube не пропустил даже со входом. Откройте Firefox и проверьте, что видео там "
+                    "играет и вы вошли в аккаунт. Если играет — подождите день-два, не скачивая.")
+        return ("YouTube принял программу за робота и просит войти в аккаунт.\n"
+                "   Что делать: выключите VPN, если он включён. Не помогло — поставьте галочку "
+                "«Входить через Firefox».")
+    return _clean(e)
 
 
 def load_config():
@@ -160,8 +203,8 @@ class App(ctk.CTk):
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
         self.title(APP_NAME)
-        self.geometry("760x720")
-        self.minsize(680, 640)
+        self.geometry("760x760")
+        self.minsize(680, 680)
         try:
             self.iconbitmap(resource_path("icon.ico"))
         except Exception:
@@ -173,6 +216,8 @@ class App(ctk.CTk):
         self.lang = tk.StringVar(value=self.cfg.get("lang", "Русский + English"))
         self.folder = tk.StringVar(value=self.cfg.get("folder", DEFAULT_DIR))
         self.playlist = tk.BooleanVar(value=False)
+        self.login = tk.BooleanVar(value=bool(self.cfg.get("login", False)))
+        self.use_login = False  # value fixed for the running download
         self.busy = False
         self.cancel_flag = False
         self.prefix = ""
@@ -207,7 +252,14 @@ class App(ctk.CTk):
                       hover_color="gray40", command=self.paste).pack(side="left", padx=(8, 0))
 
         ctk.CTkCheckBox(self, text="Если это плейлист — скачать весь плейлист", variable=self.playlist
-                        ).pack(anchor="w", pady=(2, 10), **pad)
+                        ).pack(anchor="w", pady=(2, 6), **pad)
+
+        lrow = ctk.CTkFrame(self, fg_color="transparent")
+        lrow.pack(fill="x", pady=(0, 10), **pad)
+        ctk.CTkCheckBox(lrow, text="Входить через Firefox (если YouTube просит «я не робот»)",
+                        variable=self.login).pack(side="left")
+        ctk.CTkButton(lrow, text="Открыть Firefox", width=130, fg_color="gray30", hover_color="gray40",
+                      command=self.open_firefox).pack(side="right")
 
         # Mode cards
         cards = ctk.CTkFrame(self, fg_color="transparent")
@@ -291,6 +343,17 @@ class App(ctk.CTk):
         os.makedirs(d, exist_ok=True)
         os.startfile(d)
 
+    def open_firefox(self):
+        exe = find_firefox()
+        if not exe:
+            self.log("⚠ Firefox не установлен. Скачайте его с сайта firefox.com, "
+                     "потом нажмите эту кнопку ещё раз.")
+            return
+        subprocess.Popen([exe, "https://www.youtube.com/"])
+        self.login.set(True)
+        self.log("Войдите в YouTube в открывшемся Firefox, потом закройте Firefox и нажмите «Скачать».\n"
+                 "  Лучше отдельный аккаунт, не основной: YouTube может ограничить его за скачивание.")
+
     def log(self, msg):
         def _do():
             self.logbox.configure(state="normal")
@@ -317,7 +380,8 @@ class App(ctk.CTk):
             self.set_status("⚠ Вставьте ссылку на видео")
             return
         self.cfg.update(mode=self.mode.get(), quality=self.quality.get(), lang=self.lang.get(),
-                        folder=self.folder.get())
+                        folder=self.folder.get(), login=self.login.get())
+        self.use_login = self.login.get()
         save_config(self.cfg)
         self.busy, self.cancel_flag = True, False
         self.go_btn.configure(text="✖  ОТМЕНА", fg_color="gray35", hover_color="gray45")
@@ -377,7 +441,11 @@ class App(ctk.CTk):
         }
         if self.ffmpeg_dir:
             opts["ffmpeg_location"] = self.ffmpeg_dir
+        opts.update(self._login_opts())
         return opts
+
+    def _login_opts(self):
+        return {"cookiesfrombrowser": ("firefox",)} if self.use_login else {}
 
     def _media_opts(self, outtmpl, sub_keys):
         """Options for the main download (video / audio), with already-fetched subtitles."""
@@ -483,7 +551,8 @@ class App(ctk.CTk):
         name = "%(title).150B [%(id)s].%(ext)s"
         if self.playlist.get():
             with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True, "extract_flat": "in_playlist",
-                                   "js_runtimes": JS_RUNTIMES, "logger": _Silent()}) as y:
+                                   "js_runtimes": JS_RUNTIMES, "logger": _Silent(),
+                                   **self._login_opts()}) as y:
                 pl = y.extract_info(url, download=False)
             if pl and pl.get("_type") == "playlist":
                 title = yt_dlp.utils.sanitize_filename(pl.get("title") or "Плейлист", restricted=False)[:80]
@@ -537,10 +606,15 @@ class App(ctk.CTk):
         try:
             self.log(f"\n━━━ {dict((k, t) for k, t, _ in MODES)[mode].split('  ', 1)[1]}: {url}")
             self.set_status("Получаю информацию…", 0)
+            problem = firefox_login_problem() if self.use_login else None
+            if problem:
+                raise RuntimeError(problem)
             items = self._collect(url)
             ok = failed = 0
             for i, (vurl, outtmpl) in enumerate(items, 1):
                 self._check_cancel()
+                if i > 1 and self.use_login:
+                    self._sleep(5)  # don't hammer YouTube from the user's account
                 self.prefix = f"[{i}/{len(items)}] " if len(items) > 1 else ""
                 try:
                     self._download_one(vurl, outtmpl)
@@ -549,7 +623,11 @@ class App(ctk.CTk):
                     raise
                 except Exception as e:
                     failed += 1
-                    self.log(f"❌ Ошибка: {_clean(e)}")
+                    self.log(f"❌ Ошибка: {explain(e, self.use_login)}")
+                    if is_bot_check(e):  # every next video would fail the same way
+                        if i < len(items):
+                            self.log(f"Остановился: осталось {len(items) - i} видео.")
+                        break
             if ok and not failed:
                 self._finish(True, f"✅ Готово! Файлы в папке: {self.folder.get()}")
             elif ok:
@@ -560,7 +638,7 @@ class App(ctk.CTk):
             self.log("✖ Отменено")
             self._finish(False, "Отменено")
         except Exception as e:
-            self.log(f"❌ Ошибка: {_clean(e)}")
+            self.log(f"❌ Ошибка: {explain(e, self.use_login)}")
             self._finish(False, "❌ Ошибка — подробности в журнале ниже")
 
 
@@ -586,11 +664,13 @@ class _Logger:
         pass
 
     def warning(self, msg):
-        if "No supported JavaScript runtime" in msg or "SABR" in msg:
+        if "No supported JavaScript runtime" in msg or "SABR" in msg or "No title found" in msg:
             return
         self.log("⚠ " + re.sub(r"\x1b\[[0-9;]*m", "", msg)[:300])
 
     def error(self, msg):
+        if is_bot_check(msg):
+            return  # explained in Russian by the caller
         self.log("❌ " + re.sub(r"\x1b\[[0-9;]*m", "", msg)[:500])
 
 
